@@ -17,7 +17,7 @@ Resources:
 Usage:
   python raiz_mcp_server.py
   python raiz_mcp_server.py --config /path/to/config.json
-  python raiz_mcp_server.py --dry-run
+  python raiz_mcp_server.py --dry-run   # invented example data, no API calls
 
   # In Claude Code .claude/mcp.json:
   {
@@ -28,6 +28,20 @@ Usage:
       }
     }
   }
+
+In --dry-run mode (or "dry_run": true in the config file) every response
+the server's handlers give says the data is invented, so an agent cannot relay
+it as real:
+  - initialize: the server's instructions are the dry-run notice;
+  - tools/list and resources/list: every description starts with a dry-run line;
+  - tools/call and resources/read: each JSON object gets "demo": true and a
+    "demo_notice" as its first keys, and any other text gets the notice as a
+    first line. This includes errors: the SDK's input-validation errors, our
+    own error JSON, and an exception raised while handling a request (sent
+    back as a JSON-RPC error whose message starts with the notice).
+Not labelled, because no Raiz handler runs and no data is sent: ping, and the
+protocol errors the SDK's session sends on its own (an unknown method such as
+prompts/list, a malformed request).
 
 Liberation Labs / TH Coalition -- proprietary.
 """
@@ -60,6 +74,121 @@ except ImportError:
 SERVER_VERSION = "0.1.0"
 CONFIG_DIR = Path(__file__).parent / "config"
 
+# Follows the wording of Kat's (AlleyTill) --demo banner, Project-Raiz PR #1.
+DRY_RUN_NOTICE = (
+    "DEMO: INVENTED DATA. This server is running with --dry-run: no data source "
+    "was contacted. Any facilities, violations, toxic releases, air readings, "
+    "demographics, companies and filings in this response are made up, come from "
+    "a few fixed examples (the same facilities and companies whatever location you "
+    "ask about), and describe nowhere real. Do not present them as real data."
+)
+
+
+# Put before every tool and resource description in tools/list and resources/list.
+DRY_RUN_DESCRIPTION_PREFIX = (
+    "[DRY RUN: this server returns invented example data and contacts no data "
+    "source.] "
+)
+
+
+def label_dry_run(text: str) -> str:
+    """Return a dry-run response with the invented-data label in it.
+
+    A JSON object gets ``"demo": true`` and ``"demo_notice"`` as its first keys.
+    Anything else (not JSON, or JSON that is not an object) gets the notice as a
+    line before it, so no response leaves the server unlabelled.
+    """
+    try:
+        payload = json.loads(text)
+    except (TypeError, ValueError):
+        payload = None
+    if isinstance(payload, dict):
+        labelled = {"demo": True, "demo_notice": DRY_RUN_NOTICE}
+        labelled.update({k: v for k, v in payload.items() if k not in labelled})
+        return json.dumps(labelled, indent=2)
+    return f"{DRY_RUN_NOTICE}\n\n{text}"
+
+
+def _label_items(items: list, make_notice) -> list:
+    """Label every text item; if there is none, put a notice item first."""
+    def has_text(item) -> bool:
+        return isinstance(getattr(item, "text", None), str)
+
+    labelled = [
+        item.model_copy(update={"text": label_dry_run(item.text)})
+        if has_text(item) else item
+        for item in items
+    ]
+    if not any(has_text(item) for item in items):
+        labelled.insert(0, make_notice())
+    return labelled
+
+
+def _label_dry_run_result(result: Any) -> Any:
+    """Label one request handler's result (an mcp ServerResult) as invented."""
+    import mcp.types as types
+
+    root = result.root
+    if isinstance(root, types.CallToolResult):
+        update: dict[str, Any] = {"content": _label_items(
+            list(root.content),
+            lambda: types.TextContent(type="text", text=DRY_RUN_NOTICE),
+        )}
+        if isinstance(root.structuredContent, dict):
+            labelled = {"demo": True, "demo_notice": DRY_RUN_NOTICE}
+            labelled.update({k: v for k, v in root.structuredContent.items()
+                             if k not in labelled})
+            update["structuredContent"] = labelled
+        root = root.model_copy(update=update)
+    elif isinstance(root, types.ReadResourceResult):
+        uri = root.contents[0].uri if root.contents else "raiz://dry-run"
+        root = root.model_copy(update={"contents": _label_items(
+            list(root.contents),
+            lambda: types.TextResourceContents(
+                uri=uri, text=DRY_RUN_NOTICE, mimeType="text/plain"),
+        )})
+    elif isinstance(root, (types.ListToolsResult, types.ListResourcesResult)):
+        field_name = "tools" if isinstance(root, types.ListToolsResult) else "resources"
+        root = root.model_copy(update={field_name: [
+            item.model_copy(update={
+                "description": DRY_RUN_DESCRIPTION_PREFIX + (item.description or "")})
+            for item in getattr(root, field_name)
+        ]})
+    else:
+        return result
+    return types.ServerResult(root)
+
+
+def _label_all_dry_run_responses(server: "Server") -> None:
+    """Wrap the server's request handlers so every response is labelled.
+
+    This runs at the server level, outside the SDK's own handlers, so it also
+    covers what the SDK produces itself: tools/call's input-validation errors,
+    and an exception raised while handling a request, which goes back as a
+    JSON-RPC error whose message then starts with the notice.
+    """
+    import mcp.types as types
+    from mcp.shared.exceptions import McpError
+
+    def wrap(handler):
+        async def labelled_handler(req):
+            try:
+                result = await handler(req)
+            except McpError as err:
+                raise McpError(err.error.model_copy(update={
+                    "message": f"{DRY_RUN_NOTICE} {err.error.message}"})) from err
+            except Exception as err:
+                raise McpError(types.ErrorData(
+                    code=0, message=f"{DRY_RUN_NOTICE} {err}")) from err
+            return _label_dry_run_result(result)
+        return labelled_handler
+
+    for request_type in (types.ListToolsRequest, types.CallToolRequest,
+                         types.ListResourcesRequest, types.ReadResourceRequest):
+        if request_type in server.request_handlers:
+            server.request_handlers[request_type] = wrap(
+                server.request_handlers[request_type])
+
 
 def _load_config(config_path: str = "") -> dict[str, Any]:
     cfg: dict[str, Any] = {
@@ -84,10 +213,11 @@ def create_server(config_path: str = "", dry_run: bool = False) -> "Server":
             "MCP SDK not installed. Install with: pip install mcp"
         )
 
-    server = Server("raiz")
     cfg = _load_config(config_path)
     if dry_run:
         cfg["dry_run"] = True
+    # In dry run the initialize response's instructions say the data is invented.
+    server = Server("raiz", instructions=DRY_RUN_NOTICE if cfg.get("dry_run") else None)
 
     _engine = None
     _foia = None
@@ -719,6 +849,8 @@ def create_server(config_path: str = "", dry_run: bool = False) -> "Server":
 
     @server.read_resource()
     async def read_resource(uri: str):
+        # The SDK passes a pydantic AnyUrl, which has no .endswith: str() it.
+        uri = str(uri)
         if uri.endswith("/config") or uri == "raiz://config":
             safe_cfg = {k: v for k, v in cfg.items() if "key" not in k.lower()}
             safe_cfg["has_airnow_key"] = bool(cfg.get("airnow_key"))
@@ -733,13 +865,18 @@ def create_server(config_path: str = "", dry_run: bool = False) -> "Server":
         else:
             return json.dumps({"error": f"Unknown resource: {uri}"})
 
+    if cfg.get("dry_run"):
+        _label_all_dry_run_responses(server)
     return server
 
 
 async def main(config_path: str = "", dry_run: bool = False):
     server = create_server(config_path=config_path, dry_run=dry_run)
     async with stdio_server() as (read_stream, write_stream):
-        await server.run(read_stream, write_stream)
+        # Server.run needs the initialization options (mcp 1.x); without them
+        # the server raised TypeError at startup and never answered a request.
+        await server.run(read_stream, write_stream,
+                         server.create_initialization_options())
 
 
 if __name__ == "__main__":
@@ -751,7 +888,8 @@ if __name__ == "__main__":
     )
     parser.add_argument(
         "--dry-run", action="store_true",
-        help="Use mock data instead of real API calls",
+        help="Invented example data instead of real API calls; the "
+             "server's responses say the data is invented",
     )
     args = parser.parse_args()
 

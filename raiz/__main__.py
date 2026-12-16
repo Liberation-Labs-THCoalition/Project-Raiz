@@ -3,7 +3,7 @@
 Usage:
   python -m raiz query 62701                    # What's affecting this zip code?
   python -m raiz query 62701 --actions          # Include suggested actions
-  python -m raiz query 62701 --demo             # Use mock data (no API calls)
+  python -m raiz query 62701 --demo             # Invented example data (no API calls)
 """
 from __future__ import annotations
 
@@ -26,7 +26,7 @@ def main() -> None:
     query_parser.add_argument("--actions", action="store_true",
                               help="Include suggested action items")
     query_parser.add_argument("--demo", action="store_true",
-                              help="Use mock data (no API calls)")
+                              help="Invented example data (no API calls)")
     query_parser.add_argument("--airnow-key", default="",
                               help="AirNow API key")
     query_parser.add_argument("--purpleair-key", default="",
@@ -39,7 +39,7 @@ def main() -> None:
     else:
         parser.print_help()
         print("\nQuick start:")
-        print("  python -m raiz query 62701 --demo    # See what Raíz finds")
+        print("  python -m raiz query 62701 --demo    # See what a report looks like (invented data)")
 
 
 DEMO_BANNER = (
